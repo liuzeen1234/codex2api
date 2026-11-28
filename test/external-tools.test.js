@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { toResponses, usesExternalTools, runExternalChat, readSSE } from '../src/external-tools.js';
+import { toResponses, usesExternalTools, runExternalChat, readSSE, classifyUpstreamFailure, exceptionDiagnostics } from '../src/external-tools.js';
 
 const tool = { type: 'function', function: { name: 'lookup', parameters: { type: 'object', properties: { id: { type: 'integer' } }, required: ['id'], additionalProperties: false } } };
 const request = () => ({ messages: [{ role: 'user', content: 'look up 1' }], tools: [tool] });
@@ -138,4 +138,150 @@ test('disconnect midstream cancels reader; upstream errors never leak response b
   await assert.rejects(runExternalChat({ payload: toResponses(request()) }, { credentials: creds, fetch: async () => new Response(stream) }), e => !e.message.includes('TOKEN') && e.status === 502);
   assert.ok(cancelled);
   await assert.rejects(runExternalChat({ payload: toResponses(request()) }, { credentials: creds, fetch: async () => response([]) }), /before completion/);
+});
+
+const reset = () => Object.assign(new TypeError('secret authorization MUST_NOT_LEAK'), { cause: Object.assign(new Error('secret'), { code: 'ECONNRESET' }) });
+
+test('transient connection resets retry before output and expose only safe diagnostics', async () => {
+  let attempts = 0; const retries = [];
+  const result = await runExternalChat({ payload: toResponses(request()) }, {
+    credentials: creds, retryDelayMs: 1, onRetry: d => retries.push(d),
+    fetch: async () => { if (++attempts < 3) throw reset(); return response([{ type: 'response.output_text.delta', delta: 'recovered' }, completion]); },
+  });
+  assert.equal(attempts, 3); assert.equal(result.text, 'recovered');
+  assert.deepEqual(retries.map(r => r.code), ['ECONNRESET', 'ECONNRESET']);
+  assert.ok(!JSON.stringify(retries).includes('secret'));
+});
+
+test('persistent resets stop after three attempts with a safe machine-readable error', async () => {
+  let attempts = 0;
+  await assert.rejects(runExternalChat({ payload: toResponses(request()) }, {
+    credentials: creds, retryDelayMs: 1, onRetry: () => {}, fetch: async () => { attempts++; throw reset(); },
+  }), e => e.status === 502 && e.code === 'ECONNRESET' && !e.message.includes('MUST_NOT_LEAK'));
+  assert.equal(attempts, 3);
+});
+
+test('never retries a broken stream after emitting text or a tool call', async () => {
+  for (const first of [
+    { type: 'response.output_text.delta', delta: 'partial' },
+    { type: 'response.output_item.added', output_index: 0, item: { type: 'function_call', call_id: 'call1', name: 'lookup', arguments: '' } },
+  ]) {
+    let attempts = 0, reads = 0, cancelled = false;
+    await assert.rejects(runExternalChat({ payload: toResponses(request()) }, {
+      credentials: creds, fetch: async () => {
+        attempts++;
+        return new Response(new ReadableStream({ pull(c) {
+          if (reads++ === 0) c.enqueue(new TextEncoder().encode(event(first)));
+          else c.error(reset());
+        }, cancel() { cancelled = true; } }));
+      },
+    }), e => e.code === 'ECONNRESET');
+    assert.equal(attempts, 1);
+  }
+});
+
+test('cancellation during retry backoff prevents another request', async () => {
+  const controller = new AbortController(); let attempts = 0;
+  await assert.rejects(runExternalChat({ payload: toResponses(request()), signal: controller.signal }, {
+    credentials: creds, retryDelayMs: 1000, onRetry: () => controller.abort(),
+    fetch: async () => { attempts++; throw reset(); },
+  }), e => e.status === 499 && e.code === 'REQUEST_CANCELLED');
+  assert.equal(attempts, 1);
+});
+
+test('timeout includes retry backoff and invalid SSE never leaks or retries', async () => {
+  let attempts = 0;
+  await assert.rejects(runExternalChat({ payload: toResponses(request()) }, {
+    credentials: creds, retryDelayMs: 1000, timeoutMs: 10, onRetry: () => {},
+    fetch: async () => { attempts++; throw reset(); },
+  }), e => e.status === 504 && e.code === 'UPSTREAM_TIMEOUT');
+  assert.equal(attempts, 1);
+  attempts = 0;
+  await assert.rejects(runExternalChat({ payload: toResponses(request()) }, {
+    credentials: creds, fetch: async () => { attempts++; return new Response('data: SECRET_INVALID_JSON\n\n'); },
+  }), e => e.code === 'UPSTREAM_INVALID_SSE' && !e.message.includes('SECRET'));
+  assert.equal(attempts, 1);
+});
+
+test('classifies in-band context, quota, rate and invalid-schema errors without leaking input', () => {
+  for (const [code, canonical, status, retryable] of [
+    ['context_length_exceeded', 'CONTEXT_WINDOW_EXCEEDED', 400, false],
+    ['usage_limit_reached', 'QUOTA_EXCEEDED', 429, false],
+    ['rate_limit_exceeded', 'RATE_LIMIT', 429, true],
+    ['invalid_function_parameters', 'UPSTREAM_INVALID_TOOL_SCHEMA', 400, false],
+    ['server_error', 'UPSTREAM_SERVER_ERROR', 502, true],
+  ]) {
+    const error = classifyUpstreamFailure({ type: 'response.failed', response: { error: { code, message: 'SECRET_PROMPT sk-PRIVATE_CREDENTIAL' } } });
+    assert.equal(error.code, canonical); assert.equal(error.status, status); assert.equal(error.retryable, retryable);
+    assert.ok(!JSON.stringify(error).includes('SECRET_PROMPT')); assert.ok(!error.message.includes('PRIVATE_CREDENTIAL'));
+  }
+  assert.equal(classifyUpstreamFailure({ error: { message: 'Your input exceeds the context window of this model.' } }).code, 'CONTEXT_WINDOW_EXCEEDED');
+});
+
+test('in-band temporary server errors retry safely and retain safe upstream diagnostics', async () => {
+  let attempts = 0; const diagnostics = [];
+  const result = await runExternalChat({ payload: toResponses(request()), onDiagnostic: (event, data) => diagnostics.push({ event, ...data }) }, {
+    credentials: creds, retryDelayMs: 1, onRetry: () => {}, fetch: async () => {
+      if (++attempts === 1) return response([{ type: 'response.failed', response: { id: 'resp_test', error: { type: 'server_error', code: 'server_error', message: 'SECRET_MUST_NOT_LOG' } } }]);
+      return response([{ type: 'response.output_text.delta', delta: 'OK' }, completion]);
+    },
+  });
+  assert.equal(result.text, 'OK'); assert.equal(attempts, 2);
+  const failed = diagnostics.find(d => d.event === 'upstream.response.failed');
+  assert.equal(failed.upstreamCode, 'server_error'); assert.equal(failed.upstreamResponseId, 'resp_test'); assert.equal(failed.status, undefined);
+  assert.ok(diagnostics.some(d => d.event === 'upstream.input' && d.inputBytes > 0));
+  assert.ok(!JSON.stringify(diagnostics).includes('SECRET_MUST_NOT_LOG'));
+});
+
+test('context overflow and server failure after a returned call never retry', async () => {
+  for (const afterOutput of [false, true]) {
+    let attempts = 0;
+    await assert.rejects(runExternalChat({ payload: toResponses(request()) }, {
+      credentials: creds, retryDelayMs: 1, fetch: async () => {
+        attempts++;
+        return response([
+          ...(afterOutput ? [{ type: 'response.output_item.added', output_index: 0, item: { type: 'function_call', call_id: 'c1', name: 'lookup', arguments: '' } }] : []),
+          { type: 'response.failed', response: { error: { code: afterOutput ? 'server_error' : 'context_length_exceeded' } } },
+        ]);
+      },
+    }), e => e.code === (afterOutput ? 'UPSTREAM_SERVER_ERROR' : 'CONTEXT_WINDOW_EXCEEDED'));
+    assert.equal(attempts, 1);
+  }
+});
+
+test('response.completed ends a still-open stream immediately and cancels the reader', async () => {
+  let cancelled = false;
+  const stream = new ReadableStream({ start(c) {
+    c.enqueue(new TextEncoder().encode(event({ type: 'response.output_text.delta', delta: 'finished' }) + event(completion)));
+    // Deliberately do not close: upstream may keep its HTTP connection open.
+  }, cancel() { cancelled = true; } });
+  const result = await runExternalChat({ payload: toResponses(request()) }, { credentials: creds, timeoutMs: 100, fetch: async () => new Response(stream) });
+  assert.equal(result.text, 'finished'); assert.ok(cancelled);
+});
+
+test('nested aggregate connection errors retry with safe phase and cause diagnostics', async () => {
+  let attempts = 0; const diagnostics = [];
+  const error = new TypeError('SECRET_RAW_INPUT', { cause: new AggregateError([Object.assign(new Error('SECRET_TOKEN'), { code: 'EHOSTUNREACH' })], 'private details') });
+  const result = await runExternalChat({ payload: toResponses(request()), onDiagnostic: (event, data) => diagnostics.push({ event, ...data }) }, {
+    credentials: creds, retryDelayMs: 1, onRetry: () => {}, fetch: async () => { if (++attempts === 1) throw error; return response([completion]); },
+  });
+  assert.equal(attempts, 2); assert.equal(result.text, '');
+  const exception = diagnostics.find(e => e.event === 'upstream.exception');
+  assert.equal(exception.failurePhase, 'connect'); assert.equal(exception.causeCodes, 'EHOSTUNREACH');
+  assert.ok(!JSON.stringify(diagnostics).includes('SECRET'));
+});
+
+test('certificate errors are classified without retrying or exposing raw errors', async () => {
+  let attempts = 0;
+  const error = new TypeError('fetch failed SECRET', { cause: Object.assign(new Error('SECRET_CERT_DETAILS'), { code: 'CERT_HAS_EXPIRED' }) });
+  await assert.rejects(runExternalChat({ payload: toResponses(request()) }, { credentials: creds, fetch: async () => { attempts++; throw error; } }), e => e.code === 'CERT_HAS_EXPIRED' && !e.message.includes('SECRET'));
+  assert.equal(attempts, 1);
+  const diagnostic = exceptionDiagnostics(error, 'connect');
+  assert.equal(diagnostic.causeCodes, 'CERT_HAS_EXPIRED'); assert.ok(!JSON.stringify(diagnostic).includes('SECRET'));
+});
+
+test('code-less fetch failures retry only before output and retain a diagnostic category', async () => {
+  let attempts = 0;
+  const r = await runExternalChat({ payload: toResponses(request()) }, { credentials: creds, retryDelayMs: 1, onRetry: () => {}, fetch: async () => { if (++attempts === 1) throw new TypeError('fetch failed SECRET'); return response([completion]); } });
+  assert.equal(attempts, 2); assert.deepEqual(r.toolCalls, []);
 });

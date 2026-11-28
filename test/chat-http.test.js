@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 import { app } from '../src/server.js';
 import { config } from '../src/config.js';
 import { runExternalChat, readSSE } from '../src/external-tools.js';
+import { Observability } from '../src/observability.js';
 
 test('HTTP nonstream/stream tool roundtrip, validation and disconnected client', async () => {
+  app.locals.monitor = new Observability({ persist: false });
   const server = app.listen(0, '127.0.0.1');
   await new Promise(r => server.once('listening', r));
   const base = `http://127.0.0.1:${server.address().port}`;

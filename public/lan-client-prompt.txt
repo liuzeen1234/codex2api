@@ -1,0 +1,151 @@
+codex2api 局域网调用提示词与示例
+核验日期：2026-11-19
+模型目录、容量元数据与压缩约定更新：2026-11-20
+浏览器 CORS 说明更新：2026-11-22
+图片 URL 局域网地址更新：2026-11-22
+
+【复制给其他机器上的 AI 助手】
+
+你可以通过本机的 Shell、Python、Node.js 或 HTTP 工具调用局域网 codex2api，完成文生文、图生文、文生图和图生图。收到任务后请实际执行 HTTP 请求并保存结果，不要只提供示例代码或声称已经完成。
+
+服务根地址：http://192.168.1.20:3010
+OpenAI 兼容客户端的 base_url：http://192.168.1.20:3010/v1
+当前服务无需 API Key。SDK 若强制要求非空 api_key，可使用 lan-placeholder；这只是占位符。若以后服务启用鉴权，使用我提供的 CODEX2API_API_KEY 环境变量，通过 Authorization: Bearer <key> 发送，不要打印密钥。
+
+调用规则：
+1. 首先 GET /health，确认 status=ok。文本后端应为 codex_app_server=ready；生图/改图前确认 image_generation.supported=true。连接失败时报告实际错误，请我确认网络；不要在客户端启动另一个服务器。
+2. GET /v1/models 获取实时模型列表。用 data[].id 作为请求的 model，用所选模型的 data[].reasoning_efforts[].reasoningEffort 构建推理档位选项，description 可作为选项说明；不要写死档位，也不要将模型与档位拼接为一个 model 名称。读取 context_window、effective_context_window、max_context_window、max_output_tokens 和 capacity_metadata，null 代表未知，不代表无限。当前可使用 gpt-6.2-sol；不要把模型目录中的所有输入模态当成这个 HTTP 服务已实现的接口。
+3. 文本生成：POST /v1/chat/completions，Content-Type: application/json。发送 model、messages，可选 reasoning_effort，值须来自所选模型的实时目录；当前常见档位为 low、medium、high、xhigh、max、ultra，部分模型没有 ultra。常规使用 stream=false，从 choices[0].message.content 读取结果。可用 stream=true，按 SSE 增量读取直到 data: [DONE]，并检查流中的 error。切换模型或档位时，在下一次请求修改 model 和 reasoning_effort 即可，无需重启服务。
+4. 每次文本请求提交所需完整 messages 历史；不要只凭返回的 codex.thread_id 假定下次会自动续接。文本任务不要让服务调用不必要的工具。
+5. 图片理解：POST /v1/images/analyze，使用 multipart/form-data，字段 image 上传客户端实际文件，字段 prompt 写分析要求，读取响应 text。可重复 image 字段上传多图。不要把客户端绝对路径作为服务端路径使用。
+6. 文生图：POST /v1/images/generations，JSON 包含 prompt、n:1、size:"1024x1024"、response_format:"b64_json"。按需调整目标 size，n 支持 1 到 4。生图接口可省略 model。
+7. 图生图：POST /v1/images/edits，multipart/form-data，字段 image 上传原图，prompt 描述保留内容和修改目标，response_format=b64_json，可选 size。多张参考图重复 image 字段。让 HTTP 库自动生成 multipart boundary。
+8. 生图/改图读取 data 数组中的 b64_json，解码为客户端本地 PNG，使用简洁 ASCII 文件名，返回真实存在的文件链接；不要把巨大的 Base64 打印到对话。能查看图片时检查产物。
+9. 也可使用 response_format=url，直接下载 data[].url；当前部署默认返回 http://192.168.1.20:3010/files/...，无需替换主机或增加 API 代理。服务端支持用 PUBLIC_BASE_URL 覆盖地址。若返回的主机仍为 localhost，应检查服务端启动配置及守护进程是否已重启。
+10. HTTP 连接超时可设为 10 到 15 秒，模型请求读取超时设为至少 600 秒，生图可设为 1200 秒。服务当前请求上限默认约 600 秒，客户端更长超时不会延长服务端上限。等待期间不要重复提交生图请求；断线或超时后先检查状态再决定是否重试，以免生成多份。
+11. 普通调用顺序执行，避免大量并发。失败时保留 HTTP 状态、error.code、error.message 和 request_id，明确报告失败，不伪造文本或图片结果。
+12. 如需客户端工具调用，使用 /v1/chat/completions 的标准 tools 和 tool_choice；读取 assistant.tool_calls，在本客户端执行已授权工具，再把 assistant 调用和所有对应 role=tool、tool_call_id 的结果连同完整历史提交。此路径只返回工具调用，不会自动替客户端操作文件或机器。
+13. /v1/responses 当前是简化文本接口，不要假定支持完整 OpenAI Responses 的工具、流式和会话语义。优先使用 /v1/chat/completions。这里未提供音频或视频生成接口。
+14. 不需要在客户端安装或登录 Codex，不需要复制服务机的 auth.json。服务保持在已授权局域网中使用。
+15. 读取 /v1/models 顶层 context_management，并遵循其 policy_url（当前 /context-management.txt）的压缩约定。客户端保存原始历史、预算与摘要；默认按“预计输入 + 输出/推理预留 + 工具安全余量”达到有效参考预算的 80% 提前整理，阈值可调。使用 /v1/chat/completions 摘要旧历史，保留原始 system/developer 指令、最新需求和完整工具单元；验证后替换旧前缀。不要调用不存在的 /v1/compact，不要把摘要提升为高优先级指令。
+
+请先完成健康检查，然后执行我接下来提出的具体任务。完成后给出结果、使用的接口，以及文本内容或客户端产物文件链接。
+
+【统一模型目录与档位切换】
+
+目录地址：http://192.168.1.20:3010/v1/models
+返回结构（示意，不代表容量已知）：{"object":"list","data":[{"id":"模型 ID","name":"显示名称","description":"说明","reasoning_efforts":[{"reasoningEffort":"low","description":"档位说明"}],"default_reasoning_effort":"low","input_modalities":["text","image"],"context_window":null,"max_context_window":null,"effective_context_window_percent":null,"effective_context_window":null,"max_output_tokens":null,"capacity_metadata":{"scope":"model_catalog_reference","sources":{},"cache_status":"missing","cache_fetched_at":null,"cache_max_age_seconds":86400}}],"context_management":{"strategy":"client_managed","compact_endpoint":null,"summary_endpoint":"/v1/chat/completions","policy_url":"/context-management.txt","automatic_history_truncation":false,"output_token_limit_supported":false,"context_window_selection_supported":false,"suggested_compaction_trigger_ratio":0.8}}
+
+2026-11-20 实际可见模型快照（以接口实时返回为准）：
+- gpt-6.2-sol、gpt-6.2-astra、gpt-6.1-terra、gpt-6.1-sol、gpt-6-astra、gpt-6-sol、gpt-5.6-sol、gpt-5.6-terra：low / medium / high / xhigh / max / ultra。
+- gpt-6-luna、gpt-5.6-luna：low / medium / high / xhigh / max。
+
+切换示例：
+POST /v1/chat/completions
+{"model":"gpt-6.2-astra","reasoning_effort":"high","messages":[{"role":"user","content":"请分析这个问题……"}]}
+
+推理档位控制推理强度，不是 context window 或最大输出 token 设置。客户端先选择模型，再刷新该模型允许的档位；若原先档位在新模型上不存在，应提示选择有效值或省略 reasoning_effort 使用后端默认值。保留完整消息历史后再发送下一次请求。
+
+上下文与输出限制的实际状态：
+- HTTP /v1/models 现在提供 context_window、max_context_window、effective_context_window_percent、effective_context_window、max_output_tokens 和 default_reasoning_effort；未知字段明确返回 null。优先使用上游明确字段，缺失时补充同一服务账户的有效模型缓存，并逐字段标记来源。
+- capacity_metadata.scope=model_catalog_reference，容量是目录参考信息，不是对当前请求、Codex 配置覆盖或外部工具转接路径的实际探测。cache_fetched_at 和 cache_status 告诉客户端数据来源时间与有效性；缓存超过 24 小时不再用于填容量，不会把过期数字当成当前值。
+- 2026-11-20 缓存快照中，gpt-6.2-sol、gpt-6.1-terra、gpt-6.1-sol 的 context_window 为 500000；gpt-6.2-astra 及其他上述可见模型为 272000，单位为 token。effective_context_window_percent=95 时，参考有效预算分别为 475000 和 258400。实际接入始终以接口返回和客户端更保守的配置为准，不把全部预算都当作用户输入空间。
+- 缓存另列 max_context_window=872000；这个能力字段不代表当前请求已启用最大窗口。现有 HTTP API 没有暴露窗口切换参数，不要向用户声称发送 model 或切换推理档位就能启用最大窗口。
+- 当前缓存没有提供最大输出 token，因此 max_output_tokens 返回 null。当前 Chat Completions 两条后端路径均未透传 max_tokens、max_completion_tokens 或 max_output_tokens；传入这些字段不会设置输出上限。需要控制篇幅可在提示词中提出要求，但它不是严格的 token 限制。
+- 客户端界面将 null 显示为“未知/未提供”；根据 output_token_limit_supported=false 禁用输出上限控制，根据 context_window_selection_supported=false 禁用窗口切换。不要自行填入猜测的数字。换模型时重新计算预算。
+
+完整压缩约定（包含摘要提示词、分块、工具完整性、验证与失败处理）：
+http://192.168.1.20:3010/context-management.txt
+
+【可以接在上面提示词后的任务模板】
+
+文生文：
+请调用上述服务，把以下内容整理为一份中文报告，先给结论，再列依据和待确认问题。输入：<粘贴内容>。
+
+图生文：
+请上传本机图片 <图片绝对路径> 到 /v1/images/analyze，识别文字并描述画面。对模糊内容明确标注不确定，不要猜测。
+
+文生图：
+请通过 /v1/images/generations 生成 1 张图片。画面：<主体、环境、构图、风格、光线、颜色和文字要求>。目标尺寸 1024x1024，使用 b64_json，保存到本机 <输出路径>/generated.png，检查后给出文件链接。
+
+图生图：
+请上传本机 <输入图片绝对路径>，通过 /v1/images/edits 修改。必须保留：<人物身份、构图或其他要素>；需要修改：<具体要求>。使用 b64_json，保存到本机 <输出路径>/edited.png，检查后给出文件链接。
+
+【直接调用示例】
+
+以下 curl 命令用于 bash/zsh；Windows PowerShell 可用后面的 Python 示例避免 JSON 引号问题。
+
+健康检查：
+curl --connect-timeout 10 --max-time 30 http://192.168.1.20:3010/health
+
+文本：
+curl --connect-timeout 10 --max-time 600 http://192.168.1.20:3010/v1/chat/completions -H 'Content-Type: application/json' -d '{"model":"gpt-6.2-sol","reasoning_effort":"low","messages":[{"role":"user","content":"请用中文简要介绍你能帮我完成的文本任务。"}]}'
+
+分析本地图片：
+curl --connect-timeout 10 --max-time 600 http://192.168.1.20:3010/v1/images/analyze -F 'image=@input.png' -F 'prompt=识别文字并描述图片，标注不确定的内容。'
+
+文生图（保存 JSON，然后解码，不要直接当 PNG 保存）：
+curl --connect-timeout 10 --max-time 1200 http://192.168.1.20:3010/v1/images/generations -H 'Content-Type: application/json' -d '{"prompt":"雨夜的上海街头，电影感，无文字","n":1,"size":"1024x1024","response_format":"b64_json"}' -o generated.json
+python -c "import json,base64,pathlib; r=json.load(open('generated.json',encoding='utf-8')); pathlib.Path('generated.png').write_bytes(base64.b64decode(r['data'][0]['b64_json']))"
+
+图生图：
+curl --connect-timeout 10 --max-time 1200 http://192.168.1.20:3010/v1/images/edits -F 'image=@input.png' -F 'prompt=保留主体和构图，改成水彩插画' -F 'response_format=b64_json' -o edited.json
+python -c "import json,base64,pathlib; r=json.load(open('edited.json',encoding='utf-8')); pathlib.Path('edited.png').write_bytes(base64.b64decode(r['data'][0]['b64_json']))"
+
+跨平台 Python 文本示例（仅使用标准库）：
+
+import json
+import os
+import urllib.request
+
+base = 'http://192.168.1.20:3010'
+headers = {'Content-Type': 'application/json'}
+key = os.environ.get('CODEX2API_API_KEY')
+if key:
+    headers['Authorization'] = 'Bearer ' + key
+health_request = urllib.request.Request(base + '/health', headers=headers)
+with urllib.request.urlopen(health_request, timeout=15) as response:
+    health = json.load(response)
+assert health['status'] == 'ok', health
+payload = {
+    'model': 'gpt-6.2-sol',
+    'reasoning_effort': 'low',
+    'messages': [{'role': 'user', 'content': '只回复 LAN_CLIENT_OK，不使用工具。'}],
+}
+request = urllib.request.Request(
+    base + '/v1/chat/completions',
+    data=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
+    headers=headers,
+)
+with urllib.request.urlopen(request, timeout=600) as response:
+    result = json.load(response)
+print(result['choices'][0]['message']['content'])
+
+【本次服务端核验记录】
+
+- Windows 服务机局域网 IPv4：192.168.1.20；监听端口：3010；监听地址：::（本次 IPv4 请求也已成功）。
+- 当前以太网为 Private，现有 Windows 防火墙规则允许当前 Node 程序的 TCP 入站，无需额外修改。
+- 服务机使用局域网 IP 请求 /health 成功，/v1/chat/completions 实际返回 LAN_API_OK。
+- WSL Ubuntu 使用同一局域网 IP 请求 /health 成功，/v1/chat/completions 实际返回 WSL_LAN_OK。
+- 健康检查报告原生图片运行时 supported=true。本轮未重新执行付费/消耗配额的图片生成或编辑，不把运行时检查当作实际出图验证。
+- 尚未从另一台实体局域网机器实测。客户端首次执行上面的健康检查和文本测试，即可确认该机器到服务机的完整链路；访客 Wi-Fi 或 AP 隔离仍可能阻止访问。
+- 192.168.1.20 是当前地址；若服务机 DHCP 地址变化，需要更新客户端 base_url。
+
+服务首页：http://192.168.1.20:3010/
+运行看板：http://192.168.1.20:3010/dashboard.html
+接口说明：http://192.168.1.20:3010/openapi.yaml
+压缩约定：http://192.168.1.20:3010/context-management.txt
+本提示词：http://192.168.1.20:3010/lan-client-prompt.txt
+
+【浏览器图片客户端填写】
+
+Base URL：http://192.168.1.20:3010/v1
+API Key：当前无需密钥，客户端强制填写时用 lan-placeholder。
+模型：codex（使用服务端默认 Codex 调用原生图片生成工具），不要填 gpt-image-1。
+接口协议：images/edits，multipart/form-data。
+图片字段名：image，不是 image[]；多图重复同名 image 字段。
+返回格式：有此选项时用 b64_json，避免默认 URL 中的 localhost。
+通过本站代理转发：通常不勾，直接访问局域网服务；公网代理通常无法连接此私网地址。
+
+服务已默认开启 CORS，允许任意 Origin，支持 Authorization/JSON/multipart 预检，并在实际请求保留 API_KEY 鉴权；不启用 Cookie credentials，客户端 fetch 不应设置 credentials=include。可用服务启动环境 CORS_ORIGINS 限定准确网站 Origin。
+CORS 不会绕过 HTTPS 网页访问 HTTP 服务的混合内容限制或浏览器的本地网络权限；若出现这些错误，需允许站点访问本地网络，或使用能够访问本局域网的代理。请求私有网络预检时服务会返回相应允许头，是否放行仍由浏览器决定。

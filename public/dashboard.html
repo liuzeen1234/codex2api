@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>运行看板 · Codex2API</title><link rel="stylesheet" href="/dashboard.css"></head>
+<body>
+<main>
+  <header><div><a class="brand" href="/">CODEX2API <span> / OPERATIONS</span></a><h1>运行看板 <span id="connection" class="pill">连接中</span></h1><p id="service-info">读取服务状态…</p></div><div class="actions"><a href="/">返回体验台 ↗</a><button id="refresh">刷新</button><label class="toggle"><input id="auto" type="checkbox" checked> 每 5 秒刷新</label></div></header>
+  <section class="toolbar"><label>API Key <input id="key" type="password" autocomplete="off" placeholder="仅启用鉴权时需要，不保存到浏览器"></label><label>筛选请求 <input id="search" placeholder="请求 ID / 模型 / 后端 / 错误码"></label><label>结果 <select id="outcome"><option value="">全部</option><option value="succeeded">成功</option><option value="failed">失败</option><option value="cancelled">取消</option></select></label><button id="download" class="secondary">导出近期日志 ↓</button></section>
+  <div id="notice" role="status" hidden></div>
+  <section class="metrics" aria-label="本次进程统计">
+    <article><span>活跃请求</span><strong id="active-count">—</strong><small>当前处理中</small></article>
+    <article><span>请求总数</span><strong id="total">—</strong><small>自本次服务启动</small></article>
+    <article><span>成功 / 失败 / 取消</span><strong id="outcomes">—</strong><small id="success-rate">—</small></article>
+    <article><span>平均耗时 / P95</span><strong id="latency">—</strong><small id="sample-size">近期请求样本</small></article>
+    <article><span>上游重试</span><strong id="retries">—</strong><small>临时故障恢复次数</small></article>
+    <article><span>进程内存</span><strong id="memory">—</strong><small id="uptime">—</small></article>
+  </section>
+  <section class="panel"><div class="section-head"><div><h2>请求活动</h2><p>最近 60 分钟 · 本次进程已结束的请求，按开始时间分组</p></div><span class="legend"><i></i>成功 <i class="bad"></i>失败 / 取消</span></div><div id="chart" class="chart" aria-label="每分钟请求量"></div><div class="axis"><span>60 分钟前</span><span>现在</span></div></section>
+  <section class="panel"><div class="section-head"><div><h2>正在运行</h2><p>阶段、实时耗时与重试次数</p></div><span id="updated" class="subtle"></span></div><div id="active" class="active-list"></div></section>
+  <section class="panel"><div class="section-head"><div><h2>近期请求</h2><p>点击请求查看已保留的事件时间线 · 最多保留 200 条，重启后恢复近期落盘记录</p></div></div><div class="table-wrap"><table><thead><tr><th>开始时间 / 请求 ID</th><th>模型 / 后端</th><th>结果</th><th>耗时 / 首输出</th><th>重试 / 工具 / Token</th><th>错误码</th></tr></thead><tbody id="requests"></tbody></table></div></section>
+  <section class="panel"><div class="section-head"><div><h2>事件日志</h2><p id="log-status">结构化摘要，不记录消息正文、工具参数、结果或凭据</p></div><label>级别 <select id="level"><option value="">全部</option><option value="error">错误</option><option value="warn">警告</option><option value="info">信息</option></select></label></div><div id="logs" class="logs"></div></section>
+  <footer>统计以当前服务进程为单位。看板不会调用模型，也不会执行工具。<span id="logging-status"></span></footer>
+</main>
+<dialog id="detail"><div class="section-head"><h2>请求时间线</h2><button id="close" class="secondary">关闭</button></div><pre id="detail-summary"></pre><div id="detail-events" class="logs"></div></dialog>
+<script src="/dashboard.js" defer></script>
+</body></html>

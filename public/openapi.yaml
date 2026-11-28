@@ -1,13 +1,57 @@
 openapi: 3.1.0
 info:
   title: Codex2API
-  version: 0.2.0
+  version: 0.3.0
   description: 将本机 Codex CLI 包装为文生文、文生图、图生图和图生文 API。
 servers:
   - url: http://localhost:3010
 security:
   - bearerAuth: []
 paths:
+  /api/ops/overview:
+    get:
+      summary: 运行状态、活跃请求、进程统计、最近请求及日志
+      description: 只读，不调用模型；统计按服务进程计算，响应不缓存。
+      responses:
+        '200':
+          description: 状态快照
+          content:
+            application/json:
+              schema: { type: object, additionalProperties: true }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /api/ops/requests/{id}:
+    get:
+      summary: 请求详情和当前保留的事件时间线
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: 请求元数据及脱敏事件
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { description: 请求已不在保留范围内 }
+  /api/ops/logs:
+    get:
+      summary: 查询脱敏结构化日志
+      parameters:
+        - { name: request_id, in: query, schema: { type: string } }
+        - { name: level, in: query, schema: { type: string, enum: [info, warn, error] } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 1000, default: 100 } }
+      responses:
+        '200': { description: 事件摘要列表 }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /api/ops/logs/export:
+    get:
+      summary: 导出内存中近期脱敏日志，最多1000条
+      parameters:
+        - { name: request_id, in: query, schema: { type: string } }
+        - { name: level, in: query, schema: { type: string, enum: [info, warn, error] } }
+      responses:
+        '200':
+          description: NDJSON 日志下载
+          content:
+            application/x-ndjson:
+              schema: { type: string }
+        '401': { $ref: '#/components/responses/Unauthorized' }
   /health:
     get:
       summary: 服务健康检查
@@ -25,6 +69,7 @@ paths:
   /v1/models:
     get:
       summary: 获取模型列表
+      description: 返回可见模型、推理档位与参考容量。容量优先取上游，缺失时补充同一 CODEX_HOME 中不超过24小时的模型缓存；未知容量明确为 null，不增加隐藏模型。effective_context_window 是计算参考值，不是当前请求保证。顶层 context_management 提供客户端压缩约定。
       responses:
         '200':
           description: 模型列表
@@ -37,6 +82,8 @@ paths:
                   data:
                     type: array
                     items: { $ref: '#/components/schemas/Model' }
+                  context_management:
+                    $ref: '#/components/schemas/ContextManagement'
         '401': { $ref: '#/components/responses/Unauthorized' }
   /v1/chat/completions:
     post:
@@ -186,6 +233,73 @@ components:
         object: { type: string, const: model }
         created: { type: integer }
         owned_by: { type: string }
+        name: { type: string }
+        description: { type: string }
+        reasoning_efforts:
+          type: array
+          items:
+            type: object
+            properties:
+              reasoningEffort: { type: string }
+              description: { type: string }
+        default_reasoning_effort:
+          type: [string, 'null']
+          description: 模型目录默认档位，未知为 null，不代表请求实际解析结果。
+        input_modalities:
+          type: array
+          items: { type: string }
+        context_window:
+          type: [integer, 'null']
+          minimum: 1
+          description: 目录默认上下文 token 数，未知为 null。
+        max_context_window:
+          type: [integer, 'null']
+          minimum: 1
+          description: 目录最大窗口能力，不表示当前请求已启用，不能用于替代默认窗口预算。
+        effective_context_window_percent:
+          type: [integer, 'null']
+          minimum: 1
+          maximum: 100
+        effective_context_window:
+          type: [integer, 'null']
+          description: floor(context_window * effective_context_window_percent / 100)，仅作参考；任一输入未知则为 null。
+        max_output_tokens:
+          type: [integer, 'null']
+          minimum: 1
+          description: 来源明确报告的模型输出能力，未知为 null；不表示 HTTP 支持设置输出上限。
+        capacity_metadata:
+          type: object
+          properties:
+            scope: { const: model_catalog_reference }
+            sources:
+              type: object
+              additionalProperties:
+                type: [string, 'null']
+                enum: [app_server, codex_model_cache, null]
+            cache_status:
+              type: string
+              enum: [fresh, stale, missing, invalid, unavailable]
+            cache_fetched_at:
+              type: [string, 'null']
+              format: date-time
+            cache_max_age_seconds: { type: integer, const: 86400 }
+    ContextManagement:
+      type: object
+      properties:
+        strategy: { const: client_managed }
+        compact_endpoint: { type: 'null' }
+        summary_endpoint: { const: /v1/chat/completions }
+        policy_url: { const: /context-management.txt }
+        automatic_history_truncation:
+          type: boolean
+          const: false
+          description: HTTP 转接层不自动截断，不承诺禁用后端自身的上下文管理。
+        output_token_limit_supported: { type: boolean, const: false }
+        context_window_selection_supported: { type: boolean, const: false }
+        suggested_compaction_trigger_ratio:
+          type: number
+          const: 0.8
+          description: 客户端可调建议，应将输入、输出预留与工具安全余量一并计算。
     Message:
       type: object
       required: [role]
@@ -341,3 +455,4 @@ components:
             type: { type: string }
             param: { type: ['string', 'null'] }
             code: { type: ['string', 'null'] }
+            request_id: { type: string, description: Correlates with X-Request-Id and the operations dashboard }
